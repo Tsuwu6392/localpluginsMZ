@@ -1,5 +1,5 @@
 /*:
- * @target MZ
+ * @target MV MZ
  * @plugindesc (MV/MZ) In-game debug menu that controls how variables and HP/MP/TP are allowed to change.
  * @author you
  * @help

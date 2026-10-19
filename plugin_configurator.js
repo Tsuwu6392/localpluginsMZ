@@ -55,6 +55,22 @@ const os = require('os');
 const { exec } = require('child_process');
 
 // ---------------------------------------------------------------------------
+// WSL support: let Windows-style paths (C:\Games\Foo) work when this script is
+// running inside WSL, where the same folder lives at /mnt/c/Games/Foo.
+// ---------------------------------------------------------------------------
+
+const isWsl = process.platform === 'linux' && /microsoft/i.test(os.release());
+
+// Converts "C:\foo\bar" or "C:/foo/bar" to "/mnt/c/foo/bar" under WSL.
+// Leaves anything else (including non-WSL platforms) untouched.
+function toWslPath(p) {
+  if (!isWsl || typeof p !== 'string') return p;
+  const m = p.trim().match(/^([a-zA-Z]):(?:[\\/](.*))?$/);
+  if (!m) return p;
+  return `/mnt/${m[1].toLowerCase()}/${(m[2] || '').replace(/\\/g, '/')}`;
+}
+
+// ---------------------------------------------------------------------------
 // Profiles (remembers glob/specific folders per game root)
 // ---------------------------------------------------------------------------
 
@@ -99,7 +115,7 @@ function listProfilesForGui() {
 
 let port = parseInt(process.argv[5], 10) || 8420;
 
-const initialGameRoot = path.resolve(process.argv[2] || path.join(os.homedir(), 'Downloads'));
+const initialGameRoot = path.resolve(toWslPath(process.argv[2]) || path.join(os.homedir(), 'Downloads'));
 const existingProfile = loadProfiles()[initialGameRoot];
 
 // `state` holds the active paths. Unlike the old top-level consts, these can
@@ -109,10 +125,12 @@ const existingProfile = loadProfiles()[initialGameRoot];
 const state = {
   gameRoot: initialGameRoot,
   globPluginsDir: path.resolve(
-    process.argv[3] || (existingProfile && existingProfile.globPluginsDir) || path.join(__dirname, 'global-plugins')
+    toWslPath(process.argv[3]) ||
+      (existingProfile && existingProfile.globPluginsDir) ||
+      path.join(__dirname, 'global-plugins')
   ),
   specificPluginsDir: path.resolve(
-    process.argv[4] ||
+    toWslPath(process.argv[4]) ||
       (existingProfile && existingProfile.specificPluginsDir) ||
       path.join(__dirname, 'game-plugins', path.basename(initialGameRoot))
   ),
@@ -927,7 +945,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && req.url.startsWith('/list-dir')) {
       const reqUrl = new URL(req.url, `http://localhost`);
-      const target = reqUrl.searchParams.get('path') || state.gameRoot;
+      const target = toWslPath(reqUrl.searchParams.get('path')) || state.gameRoot;
       try {
         sendJson(res, 200, { ok: true, ...listSubdirs(target) });
       } catch (e) {
@@ -939,9 +957,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && req.url === '/set-paths') {
       const bodyText = await readBody(req);
       const body = JSON.parse(bodyText || '{}');
-      const newGameRoot = path.resolve(body.gameRoot || state.gameRoot);
-      const newGlobPluginsDir = path.resolve(body.globPluginsDir || state.globPluginsDir);
-      const newSpecificPluginsDir = path.resolve(body.specificPluginsDir || state.specificPluginsDir);
+      const newGameRoot = path.resolve(toWslPath(body.gameRoot) || state.gameRoot);
+      const newGlobPluginsDir = path.resolve(toWslPath(body.globPluginsDir) || state.globPluginsDir);
+      const newSpecificPluginsDir = path.resolve(toWslPath(body.specificPluginsDir) || state.specificPluginsDir);
       const check = validatePaths(newGameRoot, newGlobPluginsDir, newSpecificPluginsDir);
       if (!check.ok) {
         sendJson(res, 400, { ok: false, error: check.error });
@@ -1004,7 +1022,13 @@ function startServer(triedFallback) {
     console.log(`Game-specific:      ${state.specificPluginsDir}`);
     console.log(`plugins.js:         ${state.pluginsJsFile}`);
     const openCmd =
-      process.platform === 'win32' ? `start "" "${url}"` : process.platform === 'darwin' ? `open "${url}"` : `xdg-open "${url}"`;
+      process.platform === 'win32'
+        ? `start "" "${url}"`
+        : process.platform === 'darwin'
+        ? `open "${url}"`
+        : isWsl
+        ? `cmd.exe /c start "" "${url}"`
+        : `xdg-open "${url}"`;
     exec(openCmd, () => {});
   });
 }
