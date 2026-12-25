@@ -143,10 +143,10 @@ function recomputeDerivedPaths() {
 }
 
 function fail(msg) {
-  // Kept only for truly unrecoverable errors (e.g. bad CLI flags in the
-  // future). Missing folders no longer go through here - see below.
-  console.error('Error: ' + msg);
-  process.exit(1);
+  // Throws so the HTTP handler can return an error instead of killing the server.
+  const err = new Error(msg);
+  err.statusCode = 400;
+  throw err;
 }
 
 // Checks that a candidate (gameRoot, globPluginsDir, specificPluginsDir)
@@ -159,20 +159,14 @@ function fail(msg) {
 // auto-created, since a missing shared folder is more likely a typo than a
 // fresh setup.
 function validatePaths(candidateGameRoot, candidateGlobPluginsDir, candidateSpecificPluginsDir) {
-  if (!fs.existsSync(candidateGlobPluginsDir) || !fs.statSync(candidateGlobPluginsDir).isDirectory()) {
+  let globStat;
+  try {
+    globStat = fs.statSync(candidateGlobPluginsDir);
+  } catch (e) {
     return { ok: false, error: `global plugins folder not found: ${candidateGlobPluginsDir}` };
   }
-  if (!fs.existsSync(candidateSpecificPluginsDir)) {
-    try {
-      fs.mkdirSync(candidateSpecificPluginsDir, { recursive: true });
-    } catch (e) {
-      return {
-        ok: false,
-        error: `could not create game-specific plugins folder: ${candidateSpecificPluginsDir} (${e.message})`,
-      };
-    }
-  } else if (!fs.statSync(candidateSpecificPluginsDir).isDirectory()) {
-    return { ok: false, error: `game-specific plugins path is not a folder: ${candidateSpecificPluginsDir}` };
+  if (!globStat.isDirectory()) {
+    return { ok: false, error: `global plugins path is not a folder: ${candidateGlobPluginsDir}` };
   }
   const candidatePluginsJsFile = path.join(candidateGameRoot, 'js', 'plugins.js');
   if (!fs.existsSync(candidatePluginsJsFile)) {
@@ -181,15 +175,36 @@ function validatePaths(candidateGameRoot, candidateGlobPluginsDir, candidateSpec
       error: `could not find js/plugins.js under game root: ${candidatePluginsJsFile} (Is "${candidateGameRoot}" the correct game root?)`,
     };
   }
+  try {
+    const specificStat = fs.statSync(candidateSpecificPluginsDir);
+    if (!specificStat.isDirectory()) {
+      return { ok: false, error: `game-specific plugins path is not a folder: ${candidateSpecificPluginsDir}` };
+    }
+  } catch (e) {
+    try {
+      fs.mkdirSync(candidateSpecificPluginsDir, { recursive: true });
+    } catch (mkdirError) {
+      return {
+        ok: false,
+        error: `could not create game-specific plugins folder: ${candidateSpecificPluginsDir} (${mkdirError.message})`,
+      };
+    }
+  }
   return { ok: true };
 }
 
+let lastSyncReport = [];
 const startupCheck = validatePaths(state.gameRoot, state.globPluginsDir, state.specificPluginsDir);
 if (!startupCheck.ok) {
   console.warn(`Warning: ${startupCheck.error}`);
   console.warn('Starting anyway - use the "Browse..." buttons in the GUI to pick valid folders.');
 } else {
   saveProfile(state.gameRoot, state.globPluginsDir, state.specificPluginsDir);
+  try {
+    ({ report: lastSyncReport } = syncPlugins());
+  } catch (e) {
+    console.warn(`Warning: could not sync plugins at startup: ${e.message}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -308,7 +323,28 @@ function readPluginsJs() {
 function writePluginsJs(pluginsFileState) {
   const body = pluginsFileState.plugins.map((p) => JSON.stringify(p)).join(',\n');
   const content = pluginsFileState.prefix + '[\n' + body + '\n]' + pluginsFileState.suffix;
-  fs.writeFileSync(state.pluginsJsFile, content, 'utf8');
+  const tmpPath = `${state.pluginsJsFile}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const backupPath = `${state.pluginsJsFile}.bak`;
+  let mode = 0o644;
+  try {
+    mode = fs.statSync(state.pluginsJsFile).mode & 0o777;
+  } catch (e) {
+    // File may not exist yet; keep the default mode.
+  }
+  try {
+    if (fs.existsSync(state.pluginsJsFile)) {
+      fs.copyFileSync(state.pluginsJsFile, backupPath);
+    }
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
+    fs.renameSync(tmpPath, state.pluginsJsFile);
+  } catch (e) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch (cleanupError) {
+      // ignore cleanup failure
+    }
+    throw e;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -419,14 +455,18 @@ function parsePluginFile(filePath) {
 // Build the data payload the GUI renders from
 // ---------------------------------------------------------------------------
 
+function pluginNameFromFile(file) {
+  return file.replace(/\.js$/i, '');
+}
+
 function buildPluginData() {
   const { plugins } = readPluginsJs();
   const sourceFiles = collectSourceFiles();
 
   return sourceFiles.map((entry) => {
-    const name = path.basename(entry.file, '.js');
+    const name = pluginNameFromFile(entry.file);
     const parsed = parsePluginFile(path.join(entry.dir, entry.file));
-    const existing = plugins.find((p) => p.name === name);
+    const existing = plugins.find((p) => p && p.name === name);
     const existingParams = existing ? existing.parameters || {} : {};
 
     const params = parsed.params.map((p) => ({
@@ -458,13 +498,40 @@ function buildPluginData() {
 // HTTP server
 // ---------------------------------------------------------------------------
 
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let data = '';
-    req.on('data', (chunk) => (data += chunk));
-    req.on('end', () => resolve(data));
+    let size = 0;
+    let tooLarge = false;
+    req.on('data', (chunk) => {
+      if (tooLarge) return;
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        tooLarge = true;
+        const err = new Error('request body too large');
+        err.statusCode = 413;
+        reject(err);
+        req.pause();
+        return;
+      }
+      data += chunk;
+    });
+    req.on('end', () => {
+      if (!tooLarge) resolve(data);
+    });
     req.on('error', reject);
   });
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function sendJson(res, status, obj) {
@@ -525,7 +592,7 @@ function renderPage(pluginData, syncReport, configError) {
   const globPluginsDir = state.globPluginsDir;
   const specificPluginsDir = state.specificPluginsDir;
   const configErrorHtml = configError
-    ? `<div class="config-warning">${configError.replace(/</g, '&lt;')} &mdash; use "Browse&hellip;" below to fix it.</div>`
+    ? `<div class="config-warning">${escapeHtml(configError)} &mdash; use "Browse&hellip;" below to fix it.</div>`
     : '';
 
   return `<!DOCTYPE html>
@@ -594,17 +661,17 @@ function renderPage(pluginData, syncReport, configError) {
 ${configErrorHtml}
 <div class="path-row">
   <label>Game root</label>
-  <input id="gameRootInput" type="text" value="${gameRoot}">
+  <input id="gameRootInput" type="text" value="${escapeHtml(gameRoot)}">
   <button class="secondary" data-browse-target="gameRootInput">Browse&hellip;</button>
 </div>
 <div class="path-row">
   <label>Global plugins</label>
-  <input id="globPluginsInput" type="text" value="${globPluginsDir}">
+  <input id="globPluginsInput" type="text" value="${escapeHtml(globPluginsDir)}">
   <button class="secondary" data-browse-target="globPluginsInput">Browse&hellip;</button>
 </div>
 <div class="path-row">
   <label>Game-specific</label>
-  <input id="specificPluginsInput" type="text" value="${specificPluginsDir}">
+  <input id="specificPluginsInput" type="text" value="${escapeHtml(specificPluginsDir)}">
   <button class="secondary" data-browse-target="specificPluginsInput">Browse&hellip;</button>
 </div>
 <div class="toolbar">
@@ -637,7 +704,7 @@ ${configErrorHtml}
 const DATA = ${dataJson};
 const INITIAL_SYNC = ${syncJson};
 const KNOWN_PROFILES = ${profilesJson};
-const CURRENT_GAME_ROOT = ${JSON.stringify(gameRoot)};
+const CURRENT_GAME_ROOT = ${JSON.stringify(gameRoot).replace(/</g, '\\u003c')};
 
 function el(tag, attrs, children) {
   const e = document.createElement(tag);
@@ -652,31 +719,41 @@ function el(tag, attrs, children) {
 
 function renderParamInput(param) {
   const type = (param.type || 'string').toLowerCase();
+  const currentValue = param.currentValue === undefined || param.currentValue === null
+    ? ''
+    : String(param.currentValue);
   let input;
   if (type === 'boolean') {
     input = el('select', {}, [
       el('option', { value: 'true' }, [document.createTextNode('true')]),
       el('option', { value: 'false' }, [document.createTextNode('false')]),
     ]);
-    input.value = String(param.currentValue) === 'false' ? 'false' : 'true';
+    input.value = currentValue === 'false' ? 'false' : 'true';
   } else if (type === 'select' && param.options && param.options.length) {
     input = el('select', {});
     param.options.forEach((opt) => {
       const o = el('option', { value: opt.value }, [document.createTextNode(opt.label)]);
       input.appendChild(o);
     });
-    input.value = param.currentValue;
+    if (currentValue !== '' && !param.options.some((opt) => String(opt.value) === currentValue)) {
+      input.appendChild(
+        el('option', { value: currentValue }, [
+          document.createTextNode(currentValue + ' (not in plugin list)'),
+        ])
+      );
+    }
+    input.value = currentValue;
   } else if (type === 'number') {
     input = el('input', { type: 'number' });
     if (param.min !== null && param.min !== undefined) input.min = param.min;
     if (param.max !== null && param.max !== undefined) input.max = param.max;
-    input.value = param.currentValue;
+    input.value = currentValue;
   } else if (type === 'note' || type.indexOf('[]') !== -1 || type.indexOf('struct') !== -1 || type === 'multiline_string') {
     input = el('textarea', {});
-    input.value = param.currentValue;
+    input.value = currentValue;
   } else {
     input = el('input', { type: 'text' });
-    input.value = param.currentValue;
+    input.value = currentValue;
   }
   input.dataset.key = param.key;
   input.dataset.type = type;
@@ -774,7 +851,7 @@ function showSyncReport(report) {
 }
 
 document.getElementById('syncBtn').addEventListener('click', async () => {
-  const resp = await fetch('/sync');
+  const resp = await fetch('/sync', { method: 'POST' });
   const json = await resp.json();
   if (!json.ok) {
     document.getElementById('syncMsg').textContent = json.error;
@@ -917,28 +994,51 @@ showSyncReport(INITIAL_SYNC);
 </html>`;
 }
 
+// Blocks DNS-rebinding and cross-origin browser requests to this local tool.
+function requestHostAndOriginAllowed(req) {
+  const address = server.address();
+  const actualPort = address && typeof address === 'object' ? address.port : port;
+  const host = String(req.headers.host || '').toLowerCase();
+  if (host !== `127.0.0.1:${actualPort}` && host !== `localhost:${actualPort}`) {
+    return false;
+  }
+  const origin = req.headers.origin;
+  if (origin) {
+    const allowedOrigins = [
+      `http://127.0.0.1:${actualPort}`,
+      `http://localhost:${actualPort}`,
+    ];
+    if (!allowedOrigins.includes(String(origin).toLowerCase())) return false;
+  }
+  return true;
+}
+
 const server = http.createServer(async (req, res) => {
   try {
-    if (req.method === 'GET' && req.url === '/') {
-      const check = validatePaths(state.gameRoot, state.globPluginsDir, state.specificPluginsDir);
-      let report = [];
-      let data = [];
-      if (check.ok) {
-        ({ report } = syncPlugins());
-        data = buildPluginData();
-      }
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(renderPage(data, report, check.ok ? null : check.error));
+    if (!requestHostAndOriginAllowed(req)) {
+      sendJson(res, 403, { ok: false, error: 'forbidden host or origin' });
       return;
     }
 
-    if (req.method === 'GET' && req.url === '/sync') {
+    if (req.method === 'GET' && req.url === '/') {
+      const check = validatePaths(state.gameRoot, state.globPluginsDir, state.specificPluginsDir);
+      let data = [];
+      if (check.ok) {
+        data = buildPluginData();
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(renderPage(data, check.ok ? lastSyncReport : [], check.ok ? null : check.error));
+      return;
+    }
+
+    if (req.method === 'POST' && req.url === '/sync') {
       const check = validatePaths(state.gameRoot, state.globPluginsDir, state.specificPluginsDir);
       if (!check.ok) {
         sendJson(res, 400, { ok: false, error: check.error });
         return;
       }
       const { report } = syncPlugins();
+      lastSyncReport = report;
       sendJson(res, 200, { ok: true, report });
       return;
     }
@@ -970,6 +1070,11 @@ const server = http.createServer(async (req, res) => {
       state.specificPluginsDir = newSpecificPluginsDir;
       recomputeDerivedPaths();
       saveProfile(state.gameRoot, state.globPluginsDir, state.specificPluginsDir);
+      try {
+        ({ report: lastSyncReport } = syncPlugins());
+      } catch (syncError) {
+        lastSyncReport = [{ file: 'sync', source: '', action: `failed: ${syncError.message}` }];
+      }
       sendJson(res, 200, {
         ok: true,
         gameRoot: state.gameRoot,
@@ -987,18 +1092,65 @@ const server = http.createServer(async (req, res) => {
       }
       const bodyText = await readBody(req);
       const entry = JSON.parse(bodyText);
-      if (!entry || !entry.name) {
+      if (
+        !entry ||
+        typeof entry !== 'object' ||
+        Array.isArray(entry) ||
+        typeof entry.name !== 'string' ||
+        !entry.name
+      ) {
         sendJson(res, 400, { ok: false, error: 'missing plugin name' });
         return;
       }
+      if (
+        entry.parameters !== undefined &&
+        (entry.parameters === null || typeof entry.parameters !== 'object' || Array.isArray(entry.parameters))
+      ) {
+        sendJson(res, 400, { ok: false, error: 'parameters must be an object' });
+        return;
+      }
+      const sourceNames = new Set(
+        collectSourceFiles().map((entry) => pluginNameFromFile(entry.file))
+      );
+      if (!sourceNames.has(entry.name)) {
+        sendJson(res, 400, {
+          ok: false,
+          error: `plugin "${entry.name}" is not provided by this repo's plugin folders`,
+        });
+        return;
+      }
       const pluginsFileState = readPluginsJs();
-      const idx = pluginsFileState.plugins.findIndex((p) => p.name === entry.name);
-      const newEntry = {
-        name: entry.name,
-        status: !!entry.status,
-        description: entry.description || '',
-        parameters: entry.parameters || {},
-      };
+      const idx = pluginsFileState.plugins.findIndex((p) => p && p.name === entry.name);
+      const existing = idx === -1 ? null : pluginsFileState.plugins[idx];
+
+      const mergedParams = {};
+      if (existing && existing.parameters && typeof existing.parameters === 'object') {
+        for (const key of Object.keys(existing.parameters)) {
+          if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+          mergedParams[key] = existing.parameters[key];
+        }
+      }
+      for (const key of Object.keys(entry.parameters || {})) {
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+        mergedParams[key] = entry.parameters[key];
+      }
+
+      const newEntry = {};
+      if (existing) {
+        for (const key of Object.keys(existing)) {
+          if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+          newEntry[key] = existing[key];
+        }
+      }
+      newEntry.name = entry.name;
+      newEntry.status = !!entry.status;
+      newEntry.description =
+        typeof entry.description === 'string'
+          ? entry.description
+          : existing && typeof existing.description === 'string'
+          ? existing.description
+          : '';
+      newEntry.parameters = mergedParams;
       if (idx === -1) pluginsFileState.plugins.push(newEntry);
       else pluginsFileState.plugins[idx] = newEntry;
       writePluginsJs(pluginsFileState);
@@ -1009,13 +1161,15 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404);
     res.end('Not found');
   } catch (e) {
-    sendJson(res, 500, { ok: false, error: e.message });
+    const status = e && e.statusCode ? e.statusCode : e instanceof SyntaxError ? 400 : 500;
+    if (status === 413) res.setHeader('Connection', 'close');
+    sendJson(res, status, { ok: false, error: e && e.message ? e.message : String(e) });
   }
 });
 
 function startServer(triedFallback) {
-  server.listen(port, () => {
-    const url = `http://localhost:${port}`;
+  server.listen(port, '127.0.0.1', () => {
+    const url = `http://127.0.0.1:${port}`;
     console.log(`Plugin Configurator running at ${url}`);
     console.log(`Game root:          ${state.gameRoot}`);
     console.log(`Global plugins:     ${state.globPluginsDir}`);

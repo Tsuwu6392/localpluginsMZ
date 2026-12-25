@@ -60,9 +60,13 @@
  * - If any skill instead relies on a plain numeric <Cooldown: n> tag (no
  *   Eval block), a second regex below also zeroes that form. Remove it if
  *   you don't use that tag.
- * - Place this plugin ANYWHERE below your cooldown-system plugin in the
- *   Plugin Manager list; load order doesn't matter here since this only
- *   patches data on the database-load event, before any battle logic runs.
+ * - Load order: place this plugin BELOW any skill-cost / cooldown plugin
+ *   that caches these notetags during database load. This plugin rewrites
+ *   $dataSkills before calling the previous DataManager.onLoad hook, so a
+ *   notetag-caching plugin listed above it sees the patched notes whether
+ *   it caches before or after its own onLoad call. A caching plugin listed
+ *   below this one can cache unpatched values; plugins that read the note
+ *   live at cast time are unaffected by load order.
  *
  * ============================================================================
  * Terms
@@ -148,9 +152,9 @@
 
     const _DataManager_onLoad = DataManager.onLoad;
     DataManager.onLoad = function(object) {
-        _DataManager_onLoad.call(this, object);
         if (object === $dataSkills) {
             patchAllSkills();
         }
+        _DataManager_onLoad.call(this, object);
     };
 })();

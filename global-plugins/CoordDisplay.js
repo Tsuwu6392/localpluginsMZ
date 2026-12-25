@@ -97,10 +97,10 @@
     const textColor    = String(params.textColor || "#ffffff");
     const shadowColor  = String(params.shadowColor || "rgba(0,0,0,0.6)");
     const mapLabelMode = String(params.mapLabel || "name");
-    const xDecimals    = Number(params.xDecimals || 1);
+    const xDecimals    = Number(params.xDecimals || 0);
     const yDecimals    = Number(params.yDecimals || 0);
     const padding      = Number(params.padding || 8);
-    const position     = String(params.position || "topRight");
+    const position     = String(params.position || "bottomRight");
 
     // Maps each of the 8 anchor points to a horizontal/vertical zone and
     // the text alignment that reads naturally from that zone.
@@ -116,7 +116,7 @@
     };
 
     function getLayout() {
-        return POSITION_LAYOUT[position] || POSITION_LAYOUT.topRight;
+        return POSITION_LAYOUT[position] || POSITION_LAYOUT.bottomRight;
     }
 
     function computeRect(width, height, layout) {
@@ -145,7 +145,9 @@
         if (mapLabelMode === "id") {
             return String($gameMap.mapId());
         }
-        const name = $dataMap ? $dataMap.name : "";
+        const name = $gameMap && typeof $gameMap.displayName === "function"
+            ? $gameMap.displayName()
+            : $dataMap && $dataMap.displayName;
         return name || String($gameMap.mapId());
     }
 
@@ -164,10 +166,6 @@
             this.contentsOpacity = 255;
             this.reposition();
             this.refresh();
-        }
-
-        updatePadding() {
-            this.padding = 4;
         }
 
         buildText() {

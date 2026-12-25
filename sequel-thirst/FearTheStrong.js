@@ -129,7 +129,6 @@
   // false-positive on an unrelated "<PsensorFast>" tag.
   const sensorRegex = new RegExp(`<${escapeRegExp(sensorTag)}[:>]`);
 
-  let fearedEncounterPending = false; // set true right before a feared event's command list runs
   const fearState = new WeakMap(); // Game_Event -> { fleeing, origSpeed, origFrequency }
 
   function getState(event) {
@@ -189,6 +188,28 @@
     return getState(event).fleeing;
   }
 
+  function activeInterpreter() {
+    const root = $gameMap && $gameMap._interpreter;
+    if (!root || !root.isRunning()) return null;
+    let interpreter = root;
+    while (interpreter._childInterpreter && interpreter._childInterpreter.isRunning()) {
+      interpreter = interpreter._childInterpreter;
+    }
+    return interpreter;
+  }
+
+  function currentFearedEncounterEvent() {
+    const interpreter = activeInterpreter();
+    if (!interpreter || !interpreter.isOnCurrentMap()) return null;
+    const eventId = interpreter.eventId();
+    if (!(eventId > 0)) return null;
+    const event = $gameMap.event(eventId);
+    if (!event || !(event instanceof Game_Event)) return null;
+    const page = event.page();
+    if (!page || ![0, 1, 2].includes(page.trigger)) return null;
+    return shouldFlee(event) ? event : null;
+  }
+
   function reverseDir(dir) {
     return dir === 5 || dir === 0 ? dir : 10 - dir;
   }
@@ -227,23 +248,16 @@
     _lock.call(this);
   };
 
-  const _start = Game_Event.prototype.start;
-  Game_Event.prototype.start = function() {
-    const page = this.page();
-    const touchTrigger = page && (page.trigger === 0 || page.trigger === 1 || page.trigger === 2);
-    if (touchTrigger && shouldFlee(this)) {
-      fearedEncounterPending = true; // consumed by BattleManager.setup below
-    }
-    _start.call(this);
-  };
-
-  // Grant preemptive strike + optional skill-seal state when a feared
-  // encounter's Battle Processing command actually runs.
+  // Grant preemptive strike + optional skill-seal state when a battle is
+  // started from the command list of a currently-fleeing sensor event.
+  // Checking the active interpreter here (instead of carrying a global flag
+  // from Game_Event.start) keeps an event that never reaches Battle
+  // Processing from leaking its bonus into a later unrelated battle.
   const _setup = BattleManager.setup;
   BattleManager.setup = function(troopId, canEscape, canLose) {
+    const fearedEncounter = currentFearedEncounterEvent();
     _setup.call(this, troopId, canEscape, canLose);
-    if (fearedEncounterPending) {
-      fearedEncounterPending = false;
+    if (fearedEncounter) {
       this._preemptive = true;
       this._surprise = false;
       if (skillSealStateId > 0) {

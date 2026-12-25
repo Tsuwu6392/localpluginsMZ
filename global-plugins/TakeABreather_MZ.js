@@ -44,7 +44,7 @@
  * @type number
  * @min 0
  * @max 100
- * @default 100
+ * @default 20
  *
  * @param CommandName
  * @text Command Name
@@ -77,12 +77,20 @@
 (function() {
     'use strict';
 
+    function numberParam(value, fallback) {
+        if (value === undefined || value === null || value === '') {
+            return fallback;
+        }
+        var parsed = Number(value);
+        return isFinite(parsed) ? parsed : fallback;
+    }
+
     var params = PluginManager.parameters('TakeABreather');
-    var HEAL_PERCENT       = Number(params['HealPercent'] || 100);
+    var HEAL_PERCENT       = numberParam(params['HealPercent'], 20);
     var COMMAND_NAME       = String(params['CommandName'] || 'Take a Breather');
-    var VULN_STATE_ID      = Number(params['VulnerableStateId'] || 0);
-    var STATE_RATE_MULT    = Number(params['StateRateMultiplier'] || 1.5);
-    var HP_FLOOR           = Number(params['HpFloor'] || 0);
+    var VULN_STATE_ID      = numberParam(params['VulnerableStateId'], 0);
+    var STATE_RATE_MULT    = numberParam(params['StateRateMultiplier'], 1.5);
+    var HP_FLOOR           = numberParam(params['HpFloor'], 0);
 
     //---------------------------------------------------------------------
     // Game_Battler - vulnerability flag
@@ -140,9 +148,9 @@
     if (HP_FLOOR > 0) {
         var _Game_Actor_setHp = Game_Actor.prototype.setHp;
         Game_Actor.prototype.setHp = function(hp) {
-            var scriptedLoss = $gameParty.inBattle() &&
-                BattleManager.canLose && BattleManager.canLose();
-            var floored = scriptedLoss ? hp : Math.max(hp, HP_FLOOR);
+            var inBattle = $gameParty && $gameParty.inBattle && $gameParty.inBattle();
+            var canLose = inBattle && BattleManager && BattleManager.canLose && BattleManager.canLose();
+            var floored = inBattle && !canLose ? Math.max(hp, HP_FLOOR) : hp;
             _Game_Actor_setHp.call(this, floored);
         };
     }
@@ -174,6 +182,33 @@
     // Scene_Battle - handle command selection and execution
     //---------------------------------------------------------------------
 
+    // The breather takes effect immediately and consumes the actor's action
+    // slot. Mark the slot so it is skipped when its turn comes up instead of
+    // being left as an unset (null-item) action.
+    var _Game_Action_prepare = Game_Action.prototype.prepare;
+    Game_Action.prototype.prepare = function() {
+        if (this._takabSkip) {
+            return;
+        }
+        _Game_Action_prepare.call(this);
+    };
+
+    var _Game_Action_needsSelection = Game_Action.prototype.needsSelection;
+    Game_Action.prototype.needsSelection = function() {
+        if (this._takabSkip) {
+            return false;
+        }
+        return _Game_Action_needsSelection.call(this);
+    };
+
+    var _Game_Action_isValid = Game_Action.prototype.isValid;
+    Game_Action.prototype.isValid = function() {
+        if (this._takabSkip) {
+            return false;
+        }
+        return _Game_Action_isValid.call(this);
+    };
+
     var _Scene_Battle_createActorCommandWindow = Scene_Battle.prototype.createActorCommandWindow;
     Scene_Battle.prototype.createActorCommandWindow = function() {
         _Scene_Battle_createActorCommandWindow.call(this);
@@ -182,14 +217,14 @@
 
     Scene_Battle.prototype.commandBreather = function() {
         var actor = BattleManager.actor();
-        if (actor) {
+        var action = BattleManager.inputtingAction();
+        if (actor && action) {
+            action._takabSkip = true;
             actor.performBreather();
+            this.onSelectAction();
+        } else {
+            this.selectNextCommand();
         }
-        // selectNextCommand advances to the next actor's command input if
-        // the party has more members left to queue, or proceeds to action
-        // execution only once everyone has chosen. This is unchanged
-        // between MV and MZ.
-        this.selectNextCommand();
     };
 
     //---------------------------------------------------------------------

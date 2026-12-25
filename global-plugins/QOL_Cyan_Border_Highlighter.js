@@ -77,11 +77,17 @@
   }
 
   //---------------------------------------------------------------------
-  // Game_Map — dirty flag on every setup call
+  // Game_Map — dirty flag on every setup/refresh call
   //---------------------------------------------------------------------
   const _Game_Map_setup = Game_Map.prototype.setup;
   Game_Map.prototype.setup = function(mapId) {
     _Game_Map_setup.call(this, mapId);
+    this._qolBorderDirty = true;
+  };
+
+  const _Game_Map_refresh = Game_Map.prototype.refresh;
+  Game_Map.prototype.refresh = function() {
+    _Game_Map_refresh.call(this);
     this._qolBorderDirty = true;
   };
 
@@ -92,6 +98,10 @@
   Game_Map.prototype.qolBorderClearDirty = function() {
     this._qolBorderDirty = false;
   };
+
+  PluginManager.registerCommand(pluginName, "refresh", function() {
+    if ($gameMap) $gameMap._qolBorderDirty = true;
+  });
 
   //---------------------------------------------------------------------
   // Spriteset_Map
