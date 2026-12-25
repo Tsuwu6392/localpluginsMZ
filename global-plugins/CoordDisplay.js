@@ -119,6 +119,20 @@
         return POSITION_LAYOUT[position] || POSITION_LAYOUT.bottomRight;
     }
 
+    // MZ Window_Base uses a fixed 36px line height and subtracts the engine's
+    // window padding (12px per side) from the declared window height to size
+    // the contents bitmap. The window must therefore be tall enough for one
+    // full line plus that padding, or the contents bitmap clips the glyphs.
+    function lineHeight() {
+        return Math.max(36, fontSize + 12);
+    }
+
+    function windowPadding() {
+        return $gameSystem && typeof $gameSystem.windowPadding === "function"
+            ? $gameSystem.windowPadding()
+            : 12;
+    }
+
     function computeRect(width, height, layout) {
         let x;
         if (layout.h === "left") {
@@ -154,7 +168,7 @@
     class Window_CoordDisplay extends Window_Base {
         constructor() {
             const width = 240;
-            const height = fontSize + padding * 2 + 8;
+            const height = lineHeight() + windowPadding() * 2;
             super(new Rectangle(0, 0, width, height));
 
             this._layout = getLayout();
@@ -166,6 +180,10 @@
             this.contentsOpacity = 255;
             this.reposition();
             this.refresh();
+        }
+
+        lineHeight() {
+            return lineHeight();
         }
 
         buildText() {
